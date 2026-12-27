@@ -1,33 +1,110 @@
-import json, os, re, html, urllib.request, unicodedata
+"""Fetch the exact ORCID record and OpenAlex author. Never search by name."""
+import json, os, re, sys, time
 from pathlib import Path
-ORCID='0000-0002-2847-6604'
-def get(url):
- with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept':'application/json','User-Agent':'Benjamin academic site'}),timeout=45) as r:return json.load(r)
-def norm(s):return ''.join(c for c in unicodedata.normalize('NFKD',s.lower()) if c.isalnum())
-rows=[]
-for group in get(f'https://pub.orcid.org/v3.0/{ORCID}/works')['group']:
- for w in group['work-summary'][:1]:
-  if w.get('type') not in ['journal-article','book','book-chapter','edited-book','review']:continue
-  title=w['title']['title']['value']; year=((w.get('publication-date') or {}).get('year') or {}).get('value',''); venue=(w.get('journal-title') or {}).get('value',''); doi=next((x['external-id-value'] for x in w.get('external-ids',{}).get('external-id',[]) if x['external-id-type']=='doi'),'');rows.append((title,year,venue,doi,''))
-key=os.getenv('OPENALEX_API_KEY','')
-if key:
- from urllib.parse import urlencode
- cursor='*'
- while cursor:
-  data=get('https://api.openalex.org/works?'+urlencode({'filter':f'author.orcid:https://orcid.org/{ORCID}','api_key':key,'per_page':100,'cursor':cursor}))
-  for w in data['results']:
-   if w.get('type') not in ['article','book','book-chapter','review']:continue
-   rows.append((w['display_name'],str(w.get('publication_year') or ''),((w.get('primary_location') or {}).get('source') or {}).get('display_name',''),(w.get('doi') or '').removeprefix('https://doi.org/'),', '.join(a['author']['display_name'] for a in w.get('authorships',[]))))
-  cursor=data['meta'].get('next_cursor') if data['results'] else None
-else: raise RuntimeError('Set OPENALEX_API_KEY repository secret before running sync')
-p=Path('publications.html'); s=p.read_text(); base=s.split('<!-- SYNC_START -->')[0]; known=norm(html.unescape(re.sub('<[^>]+>','',base))); seen=set(); additions=[]
-for title,year,venue,doi,authors in sorted(rows,key=lambda x:x[1],reverse=True):
- k=norm(title); dk=doi.lower();
- if not k or k in known or k in seen or (dk and (dk in seen or norm(dk) in known)):continue
- seen.add(k); seen.add(dk) if dk else None
- label=html.escape(title); label=f'<a href="https://doi.org/{html.escape(doi,quote=True)}">{label}</a>' if doi else label
- additions.append((year,'<li>'+html.escape(authors+' — ' if authors else '')+label+' '+html.escape(' · '.join(filter(None,[year,venue])))+'</li>'))
-block='<h2>Additional indexed publications</h2><ul class="pubs">'+''.join(x[1] for x in additions)+'</ul>' if additions else ''
-p.write_text(re.sub(r'<!-- SYNC_START -->.*?<!-- SYNC_END -->',lambda m:'<!-- SYNC_START -->'+block+'<!-- SYNC_END -->',s,flags=re.S))
-# Update homepage only for newly indexed works dated at least 2026.
-h=Path('index.html'); text=h.read_text(); recent=[x[1] for x in additions if x[0]>='2026'][:3]; original=Path('recent.html.txt').read_text(); h.write_text(re.sub(r'<!-- RECENT_START -->.*?<!-- RECENT_END -->',lambda m:'<!-- RECENT_START -->'+('<ul class="pubs">'+''.join(recent)+'</ul>' if recent else '')+original+'<!-- RECENT_END -->',text,flags=re.S))
+from urllib.request import Request, urlopen
+from urllib.parse import urlencode
+from urllib.error import HTTPError
+
+ROOT = Path(__file__).resolve().parent
+ORCID = '0000-0002-2847-6604'
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+def request(url, params=None, headers=None, form=None):
+    if params:
+        url += '?' + urlencode(params)
+    for attempt in range(3):
+        try:
+            req = Request(url, data=urlencode(form).encode() if form else None,
+                          headers={'Accept': 'application/json', 'User-Agent': 'academic-site-sync/1.0', **(headers or {})})
+            with urlopen(req, timeout=35) as res:
+                return json.load(res)
+        except HTTPError as e:
+            if e.code not in (429, 500, 502, 503, 504) or attempt == 2:
+                raise RuntimeError(f"API HTTP {e.code}") from None
+        except (OSError, ValueError):
+            if attempt == 2:
+                raise RuntimeError("API request failed") from None
+        time.sleep(2 ** attempt)
+
+def value(obj):
+    return (obj or {}).get('value') or ''
+
+def normalize_doi(doi):
+    return re.sub(r'^(https?://(dx\.)?doi\.org/|doi:\s*)', '', (doi or '').strip(), flags=re.I).lower()
+
+def fetch_orcid(orcid):
+    token = os.environ.get('ORCID_ACCESS_TOKEN')
+    if not token:
+        cid, secret = os.environ.get('ORCID_CLIENT_ID'), os.environ.get('ORCID_CLIENT_SECRET')
+        if cid and secret:
+            token = request('https://orcid.org/oauth/token', form={'client_id':cid,'client_secret':secret,'grant_type':'client_credentials','scope':'/read-public'})['access_token']
+    headers = {'Accept':'application/vnd.orcid+json'}
+    if token: headers['Authorization'] = f'Bearer {token}'
+    response = request(f'https://pub.orcid.org/v3.0/{orcid}/works',
+                       headers=headers)
+    results = []
+    for group in response['group']:
+        summaries = [w for w in group.get('work-summary', []) if w.get('type') in ('journal-article','book','book-chapter','edited-book','review','journal-issue')]
+        if not summaries:
+            continue
+        w = max(summaries, key=lambda x: int(x.get('display-index') or 0))
+        ids = (w.get('external-ids') or {}).get('external-id') or []
+        doi = next((normalize_doi(i.get('external-id-value')) for i in ids if i.get('external-id-type') == 'doi' and i.get('external-id-relationship') == 'self'), '')
+        title = value((w.get('title') or {}).get('title'))
+        date = w.get('publication-date') or {}
+        year = value(date.get('year'))
+        if title and year and year.isdigit():
+            results.append({'title':title, 'year':year, 'date': '-'.join([year,value(date.get('month')).zfill(2),value(date.get('day')).zfill(2)]), 'doi':doi, 'url':value(w.get('url')), 'venue':value(w.get('journal-title')), 'authors':[], 'type':w.get('type') or '', 'source':'ORCID'})
+    return results
+
+def fetch_openalex(orcid, author_id=''):
+    params = {}
+    if os.environ.get('OPENALEX_API_KEY'):
+        params['api_key'] = os.environ['OPENALEX_API_KEY']
+    if not author_id:
+        authors = request('https://api.openalex.org/authors', {**params, 'filter':f'orcid:https://orcid.org/{orcid}'})
+        matches = authors.get('results', [])
+        if not matches:
+            print('No OpenAlex author linked to this ORCID; using ORCID records.')
+            raise RuntimeError('No OpenAlex author linked to this ORCID.')
+        if len(matches) != 1:
+            raise RuntimeError('Multiple OpenAlex authors found. Set verified OPENALEX_AUTHOR_ID repository variable.')
+        author_id = matches[0]['id']
+    author_id = author_id.rsplit('/', 1)[-1]
+    if not re.fullmatch(r'A\d+', author_id):
+        raise RuntimeError('OpenAlex author ID must be A followed by digits.')
+    results, cursor = [], '*'
+    while cursor:
+        data = request('https://api.openalex.org/works', {**params,'filter':f'author.id:{author_id},is_retracted:false','per_page':100,'cursor':cursor,'select':'title,display_name,doi,publication_year,publication_date,type,authorships,primary_location,id'})
+        for w in data['results']:
+            if w.get('type') not in ('article','book','book-chapter','review','editorial') or not w.get('publication_year'):
+                continue
+            loc = w.get('primary_location') or {}
+            if (loc.get('source') or {}).get('type') == 'repository':
+                continue
+            title = w.get('title') or w.get('display_name')
+            if title:
+                results.append({'title':title,'year':str(w.get('publication_year') or ''),'date':w.get('publication_date') or '','doi':normalize_doi(w.get('doi')),'url':loc.get('landing_page_url') or w.get('id') or '', 'venue':(loc.get('source') or {}).get('display_name') or '', 'authors':[a['author']['display_name'] for a in w.get('authorships',[]) if (a.get('author') or {}).get('display_name')], 'type':w.get('type') or '', 'source':'OpenAlex'})
+        cursor = (data.get('meta') or {}).get('next_cursor')
+        if not data.get('results'):
+            break
+    return results
+
+def main():
+    for name, fetch in [('orcid',lambda:fetch_orcid(ORCID)),('openalex',lambda:fetch_openalex(ORCID,os.environ.get('OPENALEX_AUTHOR_ID','')))]:
+        try:
+            items=fetch()
+            items.sort(key=lambda w:(w['year'],w['title'],w['doi']))
+            path=ROOT/'data'/f'{name}.json'
+            # A transient empty result must not erase a populated cache.
+            if not items and read_json(path):
+                raise RuntimeError('Empty result; retained previous cache for review.')
+            path.write_text(json.dumps(items,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
+            print(f'Retrieved {len(items)} {name} records.')
+        except Exception as exc:
+            # Never log request URLs or credentials.
+            message = str(exc) if isinstance(exc,RuntimeError) else type(exc).__name__
+            print(f'::warning::{name} sync failed ({message}); using previous cache. Check API credentials and author ID.')
+if __name__=='__main__':main()
